@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Online Snake 1.0.1</title>
+<!-- MQTT carries messages between the two devices (needs internet) -->
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: 12px; background: #090720; color: #fff; font: 16px monospace; text-align: center; }  /* page background and text */
+h1 { color: #39ff6a; margin: 8px 0; }  /* title color */
+button, input, select { font: inherit; padding: 12px; margin: 4px; border-radius: 10px; }
+button { background: linear-gradient(135deg,#2563eb,#1e3a8a); color: #fff; border: 2px solid #38bdf8; }  /* all buttons (blue) */
+button:disabled { opacity: .5; }
+input { width: 9em; text-transform: uppercase; text-align: center; }
+canvas { display: block; margin: 4px auto; border: 3px solid #2ff3ff; touch-action: none; }  /* board border (cyan) */
+#mine { width: min(96vw, 56vh); }   /* your board size */
+#theirs { width: min(48vw, 24vh); } /* other player's board size */
+</style>
+</head>
+<body>
+<section id="lobby">
+  <h1>ONLINE SNAKE</h1>
+  <button id="host">Host a game</button>
+  <p>or join a friend:</p>
+  <input id="code" maxlength="5" placeholder="CODE" aria-label="Room code">
+  <button id="join">Join</button>
+</section>
+<p id="status" role="status"></p>
+<section id="game" hidden>
+  <label>Snake <select id="skin"></select></label>
+  <label>Background <select id="bg"></select></label>
+  <div id="them">Friend</div>
+  <canvas id="theirs" width="400" height="400"></canvas>
+  <canvas id="mine" width="400" height="400"></canvas>
+  <div id="you">You</div>
+  <button id="start" hidden>Start round</button>
+  <button onclick="location.reload()">Leave</button>
+  <p><small id="info"></small></p>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+const N = 20, S = 20;
+const STEP = 160;          // GAME SPEED: milliseconds per step (smaller is faster)
+const PREFIX = 'bloxfruits-snake/v1/';
+// SNAKE SKINS: [name, head color, body color] (looks only)
+const SKINS = [['Classic','#b6ff3c','#22c955'],['Blue','#8ac6ff','#1c6dd0'],['Red','#ff7b7b','#d91e36'],['Gold','#fff3a0','#ffb703'],['Purple','#d0a6ff','#7b2cbf'],['Pink','#ffc2dd','#e0559a']];
+// BACKGROUNDS: [name, tile color 1, tile color 2]
+const BGS = [['Neon','#0d1233','#10163c'],['Forest','#0f2e1c','#13381f'],['Ocean','#06334d','#083d5c'],['Lava','#2b0a05','#3a0f07'],['Candy','#4a1942','#571f4e']];
+
+let isHost = false, players = null, before = null, over = true, timer, stepAt = 0, ping = 0;
+const picks = [{skin:0,bg:0},{skin:1,bg:0}];   // 0 = host, 1 = guest
+const me = () => isHost ? 0 : 1;
+const say = text => $('status').textContent = text;
+
+SKINS.forEach((s, i) => $('skin').add(new Option(s[0], i)));
+BGS.forEach((b, i) => $('bg').add(new Option(b[0], i)));
+
+// ---------- CONNECTING ----------
+// Both devices talk through a free public relay, so they never need a direct link
+const RELAY = 'wss://broker.emqx.io:8084/mqtt';
+const myId = Math.random().toString(36).slice(2);
+let client, room, friend = null, heard = 0, joinTimer;
+
+function openRoom(code, ready) {
+  if (!window.mqtt) { say('Could not load the online library. Check your internet and reload.'); return; }
+  $('host').disabled = $('join').disabled = true;
+  room = PREFIX + code + '/';
+  say('Connecting...');
+  client = mqtt.connect(RELAY, {connectTimeout: 10000});
+  client.on('connect', () => client.subscribe(room + (isHost ? 'host' : 'guest'), ready));
+  client.on('message', (topic, text) => {
+    let m;
+    try { m = JSON.parse(text); } catch (e) { return; }
+    if (m) arrived(m);
+  });
+  client.on('error', () => say('Could not reach the relay. Check your internet, then reload.'));
+}
+// Send to the other side
+function send(data) {
+  if (client && client.connected && (friend || data.t == 'hello'))
+    client.publish(room + (isHost ? 'guest' : 'host'), JSON.stringify({...data, from: myId, to: friend}));
+}
+function arrived(m) {
+  if (isHost && m.t == 'hello' && (!friend || friend == m.from)) {
+    friend = m.from;
+    send({t:'welcome'});
+    enter();
+    return;
+  }
+  if (!isHost && m.t == 'welcome' && m.to == myId && !friend) {
+    friend = m.from;
+    clearTimeout(joinTimer);
+    enter();
+    return;
+  }
+  if (!friend || m.from != friend) return;
+  heard = Date.now();
+  if (m.t == 'bye') return lost();
+  receive(m);
+}
+function enter() {
+  heard = Date.now();
+  $('lobby').hidden = true;
+  $('game').hidden = false;
+  $('start').hidden = !isHost;
+  $('skin').value = picks[me()].skin;
+  say(isHost ? 'Connected! Pick your look, then start.' : 'Connected! Pick your look. The host starts.');
+  send({t:'pick', ...picks[me()]});
+}
+function lost() {
+  over = true;
+  clearTimeout(timer);
+  $('start').disabled = true;
+  say('Your friend disconnected. Tap Leave to start again.');
+  friend = 'gone';
+}
+setInterval(() => { if (friend && friend != 'gone' && Date.now() - heard > 8000) lost(); }, 1000);
+addEventListener('pagehide', () => send({t:'bye'}));
+
+$('host').onclick = () => {
+  const code = Array.from({length:5}, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.random() * 31 | 0]).join('');
+  isHost = true;
+  openRoom(code, () => { if (!friend) say('Room code: ' + code + '. Waiting for your friend...'); });
+};
+$('join').onclick = () => {
+  const code = $('code').value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{5}$/.test(code)) return say('Enter the 5 character code.');
+  isHost = false;
+  openRoom(code, () => {
+    say('Joining...');
+    send({t:'hello'});
+    joinTimer = setTimeout(() => { say('No room with that code. Reload and try again.'); }, 8000);
+  });
+};
+function receive(m) {
+  if (m.t == 'pick' && SKINS[m.skin] && BGS[m.bg]) picks[1 - me()] = {skin: m.skin, bg: m.bg};
+  if (m.t == 'turn' && isHost) turn(1, m.x, m.y);
+  if (m.t == 'ping') send({t:'pong', at: m.at});
+  if (m.t == 'pong') ping = Math.round(performance.now() - m.at);
+  if (m.t == 'state' && !isHost) update(m);
+}
+function changeLook() {
+  picks[me()] = {skin: +$('skin').value, bg: +$('bg').value};
+  send({t:'pick', ...picks[me()]});
+}
+$('skin').onchange = $('bg').onchange = changeLook;
+setInterval(() => send({t:'ping', at: performance.now()}), 2000);
+
+// ---------- GAME RULES (the host runs these) ----------
+function food(p) {
+  do p.food = [Math.random() * N | 0, Math.random() * N | 0];
+  while (p.body.some(q => q + '' == p.food + ''));
+}
+$('start').onclick = () => {
+  const list = [0, 1].map(() => ({body: [[6,10],[5,10],[4,10]], dir: [1,0], queue: [], score: 0, dead: false}));
+  list.forEach(food);
+  clearTimeout(timer);
+  update({players: list, over: false});
+  send({t:'state', players: list, over: false});
+  timer = setTimeout(run, 1500);   // short pause before moving
+};
+function run() {
+  const list = structuredClone(players);
+  for (const p of list) {
+    if (p.dead) continue;
+    if (p.queue.length) p.dir = p.queue.shift();
+    const head = [p.body[0][0] + p.dir[0], p.body[0][1] + p.dir[1]];
+    const eat = head + '' == p.food + '';
+    const body = eat ? p.body : p.body.slice(0, -1);
+    if (head.some(v => v < 0 || v >= N) || body.some(q => q + '' == head + '')) { p.dead = true; continue; }
+    p.body.unshift(head);
+    if (eat) { p.score++; food(p); } else p.body.pop();
+  }
+  const done = list.filter(p => !p.dead).length < 2;   // last snake alive wins
+  update({players: list, over: done});
+  send({t:'state', players: list, over: done});
+  if (!done) timer = setTimeout(run, STEP);
+}
+function turn(who, x, y) {
+  if (over || !players || Math.abs(x) + Math.abs(y) !== 1) return;
+  const p = players[who], last = p.queue[p.queue.length - 1] || p.dir;
+  if (p.queue.length < 2 && !(x && last[0]) && !(y && last[1])) p.queue.push([x, y]);
+}
+
+// ---------- SCREEN ----------
+function update(m) {
+  before = players && !over ? players : m.players;
+  players = m.players;
+  over = m.over;
+  stepAt = performance.now();
+  $('start').disabled = !over;
+  $('skin').disabled = $('bg').disabled = !over;
+  const mine = players[me()], theirs = players[1 - me()];
+  $('you').textContent = 'You: ' + mine.score + (mine.dead ? ' (out)' : '');
+  $('them').textContent = 'Friend: ' + theirs.score + (theirs.dead ? ' (out)' : '');
+  if (!over) return say('');
+  const a = players.filter(p => !p.dead)[0];
+  const winner = a ? players.indexOf(a) : mine.score == theirs.score ? -1 : mine.score > theirs.score ? me() : 1 - me();
+  say(winner < 0 ? 'It\u2019s a draw!' : winner == me() ? 'You win!' : 'Your friend wins!');
+}
+// Draws 60 times a second and slides the snake between steps so it looks smooth
+function draw(canvas, who, slide) {
+  const c = canvas.getContext('2d');
+  const [, a, b] = BGS[picks[who].bg], [, head, body] = SKINS[picks[who].skin];
+  for (let x = 0; x < N; x++) for (let y = 0; y < N; y++) { c.fillStyle = (x + y) % 2 ? a : b; c.fillRect(x * S, y * S, S, S); }
+  if (!players) return;
+  const p = players[who], old = before[who].body;
+  c.fillStyle = '#ff2e4d';   // FOOD color
+  c.fillRect(p.food[0] * S + 3, p.food[1] * S + 3, S - 6, S - 6);
+  for (let i = p.body.length - 1; i >= 0; i--) {
+    const to = p.body[i], from = old[i] || old[old.length - 1], k = p.dead ? 1 : slide;
+    c.fillStyle = i ? body : head;
+    c.fillRect((from[0] + (to[0] - from[0]) * k) * S + 1, (from[1] + (to[1] - from[1]) * k) * S + 1, S - 2, S - 2);
+  }
+}
+let frames = 0, since = performance.now(), fps = 0;
+(function frame(now) {
+  const slide = Math.max(0, Math.min(1, (now - stepAt) / STEP));
+  draw($('mine'), me(), slide);
+  draw($('theirs'), 1 - me(), slide);
+  frames++;
+  if (now - since >= 1000) { fps = Math.round(frames * 1000 / (now - since)); frames = 0; since = now; $('info').textContent = fps + ' fps, delay ' + ping + ' ms'; }
+  requestAnimationFrame(frame);
+})(performance.now());
+
+// ---------- CONTROLS ----------
+function steer(x, y) { if (isHost) turn(0, x, y); else send({t:'turn', x, y}); }
+addEventListener('keydown', e => {
+  const d = {arrowup:[0,-1], w:[0,-1], arrowdown:[0,1], s:[0,1], arrowleft:[-1,0], a:[-1,0], arrowright:[1,0], d:[1,0]}[e.key.toLowerCase()];
+  if (d && !$('game').hidden) { e.preventDefault(); steer(...d); }
+});
+let touch = null;
+$('mine').onpointerdown = e => { touch = [e.clientX, e.clientY]; $('mine').setPointerCapture(e.pointerId); };
+$('mine').onpointermove = e => {
+  if (!touch) return;
+  const x = e.clientX - touch[0], y = e.clientY - touch[1];
+  if (Math.max(Math.abs(x), Math.abs(y)) < 22) return;
+  Math.abs(x) > Math.abs(y) ? steer(Math.sign(x), 0) : steer(0, Math.sign(y));
+  touch = [e.clientX, e.clientY];
+};
+$('mine').onpointerup = $('mine').onpointercancel = () => touch = null;
+</script>
+</body>
+</html>
